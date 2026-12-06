@@ -885,18 +885,26 @@ def _resumen_pedido(uid, models, order, order_number, canonical_school, website_
 
     paquetes = []
     for i, p in enumerate(paquetes_raw, 1):
-        entregado = p.get("state") == "done"
-        estado = _status_label(p) or ("Entregado" if entregado else "En preparación")
+        estado = _status_label(p) or ""
+        # Colegio/Samara: el almacén lo deja ("Listo para recolección en ...") y luego el
+        # profesor o Samara lo entregan a la mamá ("Recogido en ..."). Solo eso cuenta como entregado.
+        listo = estado.startswith("Listo para recolección")
+        entregado = p.get("state") == "done" and not listo
+        estado = estado or ("Entregado" if entregado else "En preparación")
         item = {
             "paquete": i,
             "entrega": p.get("name"),
             "sporthouse_status": estado,
             "entregado": entregado,
+            "listo_para_recoger": listo,
             "productos": (productos.get(p["id"]) or [])[:8],
         }
         if entregado:
             item["fecha_entrega"] = _fmt_fecha(p.get("date_done"))
-            item["lugar_entrega"] = lugares.get(p["id"])
+            item["lugar_entrega"] = ("en Samara" if "Samara" in estado else "en el colegio") if estado.startswith("Recogido") else lugares.get(p["id"])
+        elif listo:
+            item["lugar_recoger"] = "en Samara" if "Samara" in estado else "en el colegio"
+            item["desde"] = _fmt_fecha(p.get("date_done"))
         else:
             item["fecha_estimada"] = _fmt_fecha(p.get("scheduled_date"))
         paquetes.append(item)
@@ -907,6 +915,9 @@ def _resumen_pedido(uid, models, order, order_number, canonical_school, website_
         resumen = "Pedido recibido, todavía sin entregas registradas"
     elif entregados == total:
         resumen = "Entregado" if total == 1 else f"Entregado completo ({total} paquetes)"
+    elif any(p.get("listo_para_recoger") for p in paquetes) and not entregados:
+        lugar = next(p["lugar_recoger"] for p in paquetes if p.get("listo_para_recoger"))
+        resumen = f"Listo para recoger {lugar}" if total == 1 else f"Listo para recoger {lugar} · {total} paquetes"
     elif entregados:
         resumen = f"Entrega parcial · {entregados} de {total} paquetes entregados"
     else:
@@ -2112,6 +2123,8 @@ La regla no es memorizar ejemplos: usa criterio conversacional.
   *Estado:* <resumen>
   (línea en blanco)
   Por cada paquete: "✅ Paquete N · Entregado <lugar_entrega> el <fecha_entrega>" si entregado,
+  "📍 Paquete N · Listo para recoger <lugar_recoger> (desde el <desde>)" si listo_para_recoger es true
+  (explica que lo recoge con el profesor o en Samara, según el lugar),
   o "🚚 Paquete N · <sporthouse_status> · llega aprox. <fecha_estimada>" si no; debajo, en una línea, sus productos
   separados por coma (si son muchos, los 3 primeros y "y N más"). Si solo hay un paquete, no digas "Paquete 1".
   Omite lugar o fecha si vienen vacíos; nunca inventes fechas.
