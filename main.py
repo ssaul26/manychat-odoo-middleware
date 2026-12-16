@@ -1,4 +1,6 @@
 from fastapi import FastAPI, Query, Request
+from fastapi.responses import JSONResponse
+import hmac
 import xmlrpc.client
 import os
 from collections import defaultdict, OrderedDict
@@ -551,7 +553,14 @@ HEADERS = {
 async def send_whatsapp(request: Request):
     try:
         data = await request.json()
+        return _send_whatsapp(data)
+    except Exception as e:
+        return {"error": str(e)}
 
+
+def _send_whatsapp(data: dict):
+    """Crea (o encuentra) el contacto en ManyChat y le pone los campos del aviso."""
+    try:
         phone = data.get("phone")
         name = data.get("name")
         order_number = data.get("order_number")
@@ -689,27 +698,144 @@ def _wa_worker(subscriber_id):
 async def update_whatsapp_fields(request: Request):
     try:
         data = await request.json()
-        subscriber_id = data.get("subscriber_id")
-        if not subscriber_id:
-            return {"error": "Falta subscriber_id"}
-
-        key = str(subscriber_id)
-        with _wa_lock:
-            queue = _wa_pending.setdefault(key, OrderedDict())
-            order_key = data.get("order_number") or ""
-            queue.pop(order_key, None)   # el estatus más reciente de cada pedido reemplaza al anterior
-            queue[order_key] = data
-            start_worker = key not in _wa_workers
-            if start_worker:
-                _wa_workers.add(key)
-            position = len(queue)
-        if start_worker:
-            threading.Thread(target=_wa_worker, args=(key,), daemon=True).start()
-
-        return {"status": "queued", "subscriber_id": subscriber_id, "position": position}
-
+        return _queue_whatsapp(data)
     except Exception as e:
         return {"error": str(e)}
+
+
+def _queue_whatsapp(data: dict):
+    """Encola el aviso para un contacto que ya existe en ManyChat."""
+    subscriber_id = data.get("subscriber_id")
+    if not subscriber_id:
+        return {"error": "Falta subscriber_id"}
+
+    key = str(subscriber_id)
+    with _wa_lock:
+        queue = _wa_pending.setdefault(key, OrderedDict())
+        order_key = data.get("order_number") or ""
+        queue.pop(order_key, None)   # el estatus más reciente de cada pedido reemplaza al anterior
+        queue[order_key] = data
+        start_worker = key not in _wa_workers
+        if start_worker:
+            _wa_workers.add(key)
+        position = len(queue)
+    if start_worker:
+        threading.Thread(target=_wa_worker, args=(key,), daemon=True).start()
+
+    return {"status": "queued", "subscriber_id": subscriber_id, "position": position}
+
+
+# ============================================================
+# AVISO DE ESTATUS QUE MANDA ODOO (acción "Enviar notificación webhook")
+# ============================================================
+# Reemplaza el código Python de la automatización "Correo electrónico" (acción 1257)
+# para que no cuente en las líneas de código de Odoo. Odoo manda la entrega
+# (stock.picking) con los campos _id, x_studio_estado_sporthouse, partner_id,
+# sale_id y origin; aquí se hace lo mismo que hacía ese código.
+# Odoo solo espera 1 s la respuesta, así que el trabajo se hace en segundo plano.
+
+ODOO_WEBHOOK_TOKEN = os.getenv("ODOO_WEBHOOK_TOKEN", "")
+_ODOO_WAIT_SECONDS = 3   # deja que Odoo termine de guardar la entrega antes de escribirle
+
+
+def _odoo_call():
+    common = xmlrpc.client.ServerProxy(f"{ODOO_URL}/xmlrpc/2/common")
+    uid = common.authenticate(ODOO_DB, ODOO_USER, ODOO_PASSWORD, {})
+    if not uid:
+        raise RuntimeError("No se pudo autenticar en Odoo")
+    models = xmlrpc.client.ServerProxy(f"{ODOO_URL}/xmlrpc/2/object", allow_none=True)
+
+    def call(model, method, args, kwargs=None):
+        return models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, model, method, args, kwargs or {})
+    return call
+
+
+def _m2o_id(value):
+    """Odoo puede mandar un many2one como id, [id, nombre] o {"id": ..}."""
+    if isinstance(value, dict):
+        return value.get("id")
+    if isinstance(value, (list, tuple)):
+        return value[0] if value else None
+    return value or None
+
+
+def _first_id(value):
+    if isinstance(value, (list, tuple)):
+        return value[0] if value else None
+    return value or None
+
+
+def _odoo_status_notice(data: dict):
+    picking_id = _m2o_id(data.get("_id") or data.get("id"))
+    partner_id = _m2o_id(data.get("partner_id"))
+    sale_id = _m2o_id(data.get("sale_id"))
+    status = data.get("x_studio_estado_sporthouse") or ""
+    if not partner_id or not status:
+        logging.info("Aviso Odoo sin contacto o sin estatus (entrega %s)", picking_id)
+        return
+
+    time.sleep(_ODOO_WAIT_SECONDS)
+    call = _odoo_call()
+
+    partner = call("res.partner", "read", [[partner_id]],
+                   {"fields": ["name", "phone", "phone_sanitized", "x_studio_manychat_suscriber_id"]})[0]
+    phone = re.sub(r"\D", "", partner.get("phone") or "")
+    if len(phone) == 10:
+        phone = "521" + phone
+
+    order_number = data.get("origin") or ""
+    tracking_code = ""
+    if sale_id:
+        order_number = call("sale.order", "read", [[sale_id]], {"fields": ["name"]})[0].get("name") or order_number
+        url = call("sale.order", "get_base_url", [[sale_id]]) + call("sale.order", "get_portal_url", [[sale_id]])
+        tracker_id = _first_id(call("link.tracker", "search_or_create", [[{"url": url}]]))
+        if tracker_id:
+            tracking_code = call("link.tracker", "read", [[tracker_id]], {"fields": ["code"]})[0].get("code") or ""
+
+    # Si el contacto no tiene su ID de ManyChat, se toma de otro contacto con el mismo teléfono
+    subscriber_id = partner.get("x_studio_manychat_suscriber_id") or ""
+    if not subscriber_id and partner.get("phone_sanitized"):
+        others = call("res.partner", "search_read",
+                      [[["phone_sanitized", "=", partner["phone_sanitized"]],
+                        ["x_studio_manychat_suscriber_id", "!=", False]]],
+                      {"fields": ["x_studio_manychat_suscriber_id"], "limit": 1})
+        if others:
+            subscriber_id = others[0]["x_studio_manychat_suscriber_id"]
+            call("res.partner", "write", [[partner_id], {"x_studio_manychat_suscriber_id": subscriber_id}])
+
+    if not (phone and order_number):
+        logging.info("Aviso Odoo sin teléfono o sin pedido (entrega %s)", picking_id)
+        return
+
+    notice = {"order_number": order_number, "status": status, "tracking_code": tracking_code}
+    if subscriber_id:
+        _queue_whatsapp(dict(notice, subscriber_id=subscriber_id))
+        return
+
+    result = _send_whatsapp(dict(notice, phone=phone, name=partner.get("name") or ""))
+    if result.get("subscriber_id"):
+        call("res.partner", "write", [[partner_id], {"x_studio_manychat_suscriber_id": str(result["subscriber_id"])}])
+    if result.get("error") and picking_id:
+        call("stock.picking", "message_post", [[picking_id]],
+             {"body": "No se pudo enviar el WhatsApp de ManyChat: %s" % result["error"],
+              "subtype_xmlid": "mail.mt_note"})
+    logging.info("Aviso Odoo %s %s -> %s: %s", picking_id, order_number, status, result)
+
+
+def _odoo_status_notice_safe(data: dict):
+    try:
+        _odoo_status_notice(data)
+    except Exception:
+        logging.exception("No se pudo procesar el aviso de Odoo: %s", data)
+
+
+@app.post("/odoo/aviso_estatus")
+async def odoo_aviso_estatus(request: Request, token: str = ""):
+    if not ODOO_WEBHOOK_TOKEN or not hmac.compare_digest(token, ODOO_WEBHOOK_TOKEN):
+        return JSONResponse({"error": "No autorizado"}, status_code=403)
+    data = await request.json()
+    threading.Thread(target=_odoo_status_notice_safe, args=(data,), daemon=True).start()
+    return {"status": "recibido"}
 
 
 # ============================================================
