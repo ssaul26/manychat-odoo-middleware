@@ -861,10 +861,20 @@ def _resumen_pedido(uid, models, order, order_number, canonical_school, website_
             moves = models.execute_kw(
                 ODOO_DB, uid, ODOO_PASSWORD, "stock.move", "search_read",
                 [[["picking_id", "in", ids], ["state", "!=", "cancel"]]],
-                {"fields": ["picking_id", "product_id", "product_uom_qty"], "limit": 200},
+                {"fields": ["picking_id", "product_id", "product_uom_qty", "sale_line_id"], "limit": 200},
             ) or []
+            # El nombre se toma de la línea del pedido (lo que vio la mamá al comprar), no del
+            # nombre interno del producto.
+            line_ids = list({m["sale_line_id"][0] for m in moves if m.get("sale_line_id")})
+            line_names = {}
+            if line_ids:
+                for line in models.execute_kw(
+                    ODOO_DB, uid, ODOO_PASSWORD, "sale.order.line", "read",
+                    [line_ids], {"fields": ["name"], "context": {"lang": "es_419"}},
+                ) or []:
+                    line_names[line["id"]] = (line.get("name") or "").split("\n")[0].strip()
             for m in moves:
-                nombre = (m.get("product_id") or [None, ""])[1]
+                nombre = line_names.get((m.get("sale_line_id") or [None])[0]) or (m.get("product_id") or [None, ""])[1]
                 nombre = re.sub(r"^\[[^\]]*\]\s*", "", nombre or "")
                 qty = m.get("product_uom_qty") or 0
                 productos.setdefault(m["picking_id"][0], []).append(
