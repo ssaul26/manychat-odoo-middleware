@@ -337,6 +337,38 @@ def tool_fechas_entrega(school: str) -> dict:
     }
 
 
+def tool_catalogo_escuela(school: str) -> dict:
+    """Todos los productos publicados de la tienda de la escuela, con precio y liga."""
+    uid, models = base._odoo()
+    resolved = base._resolve_school(uid, models, _exact_school(school))
+    if resolved.get("status") != "ok":
+        return {"status": resolved.get("status"), "school_resolution": resolved,
+                "message": "Confirma la escuela con la mamá."}
+    website_id = resolved.get("website_id")
+    domain_url = resolved.get("domain")
+    fields = base._available_fields(uid, models, "product.template")
+    search = [["website_id", "=", website_id], ["sale_ok", "=", True]]
+    if "is_published" in fields:
+        search.append(["is_published", "=", True])
+    read = [f for f in ("name", "list_price", "website_url", "categ_id") if f in fields or f == "name"]
+    products = models.execute_kw(
+        base.ODOO_DB, uid, base.ODOO_PASSWORD, "product.template", "search_read", [search],
+        {"fields": read, "limit": 200, "order": "name asc", "context": {"lang": "es_419"}},
+    ) or []
+    return {
+        "status": "ok",
+        "escuela": resolved.get("canonical_school"),
+        "tienda": base._absolute_website_url(domain_url, "/shop"),
+        "productos": [{
+            "nombre": p.get("name"),
+            "precio_mxn": p.get("list_price"),
+            "categoria": _m2o(p.get("categ_id")),
+            "liga": base._absolute_website_url(domain_url, p.get("website_url")) if p.get("website_url") else None,
+        } for p in products],
+        "nota": "Precios de lista; pueden variar por talla u opción en la página del producto.",
+    }
+
+
 def tool_buscar_producto(school: str, query: str) -> dict:
     return base.buscar_producto_escuela(_exact_school(school), query or "")
 
@@ -394,6 +426,19 @@ TOOLS = [
         },
     },
     {
+        "name": "catalogo_escuela",
+        "description": (
+            "Lista completa de productos publicados en la tienda de una escuela (nombre, precio, categoría y liga). "
+            "Úsala cuando buscar_producto no encuentre lo que piden, cuando la búsqueda sea general ('qué venden', "
+            "'la playera de juego') o para elegir el producto correcto entre varios parecidos."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"school": {"type": "string", "description": "Escuela de la mamá."}},
+            "required": ["school"],
+        },
+    },
+    {
         "name": "pasar_a_amairani",
         "description": (
             "Pasa la conversación a una persona del equipo (Amairani). ÚSALA POCO: solo en los casos de la lista "
@@ -421,7 +466,7 @@ AYUDAR A COMPRAR (lo más importante)
 - Si quieren comprar, reponer algo que se perdió, otra talla o algo más: averigua la escuela (si no la sabes, revisa mis_pedidos o pregúntala), busca el producto con buscar_producto y comparte la liga directa del producto con su precio.
 - Explica cómo comprarlo en pocos pasos según la base de conocimiento: elegir talla, llenar en la misma página los datos del alumno (y nombre/número a estampar si aplica), agregar al carrito, elegir la entrega y pagar con tarjeta.
 - Dile hasta cuándo comprar y cuándo se entrega (fechas_entrega) para que sepa qué esperar.
-- Si el producto no aparece, dilo y comparte la liga de la tienda de su escuela.
+- Si buscar_producto no trae exactamente lo que piden, revisa catalogo_escuela antes de decir que no existe (los nombres de la tienda pueden ser distintos: "playera de juego" puede ser "Jersey Home"/"Jersey Visit"). Ofrece primero la prenda suelta y menciona el kit como opción. Si de verdad no está, dilo y comparte la liga de la tienda.
 - "Se perdió la playera / quiero otra" es una COMPRA, no un cambio: ayúdale a comprarla.
 
 FECHAS Y URGENCIAS
@@ -548,6 +593,11 @@ def _run_tool(name: str, args: dict, state: dict) -> dict:
             return result
         if name == "buscar_producto":
             return tool_buscar_producto(args.get("school", ""), args.get("query", ""))
+        if name == "catalogo_escuela":
+            result = tool_catalogo_escuela(args.get("school", ""))
+            if result.get("status") == "ok" and result.get("escuela"):
+                state["school"] = result["escuela"]
+            return result
         if name == "pasar_a_amairani":
             state["escalation"] = {
                 "tipo": args.get("tipo") or "otro",
