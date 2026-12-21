@@ -182,6 +182,32 @@ def _log_unanswered(line: str) -> None:
 # Herramientas (todas de solo lectura en Odoo)
 # ----------------------------------------------------------------------
 
+def _exact_school(school: str) -> str:
+    """Si lo escrito es exactamente el nombre de una escuela (sin "Sporthouse"), regresa su nombre
+    completo; así "Yaocalli" no se confunde con "Yaocalli UP"."""
+    wanted = base._norm(base._display_school(school or "")).strip()
+    if not wanted:
+        return school or ""
+    try:
+        uid, models = base._odoo()
+        for item in base._school_registry(uid, models):
+            name = item.get("canonical_school") or ""
+            if base._norm(base._display_school(name)).strip() == wanted:
+                return name
+    except Exception:
+        logger.warning("No se pudo revisar el nombre exacto de la escuela", exc_info=True)
+    return school or ""
+
+
+def _whatsapp(text: str) -> str:
+    """Ajusta el markdown a lo que WhatsApp entiende."""
+    text = re.sub(r"\*\*(.+?)\*\*", r"*\1*", text, flags=re.S)
+    text = re.sub(r"__(.+?)__", r"_\1_", text, flags=re.S)
+    text = re.sub(r"(?m)^\s*#{1,6}\s*", "", text)
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1: \2", text)
+    return text.strip()
+
+
 def tool_mis_pedidos(phone: str) -> dict:
     caller = base._phone10(phone)
     if not caller:
@@ -229,12 +255,12 @@ def tool_mis_pedidos(phone: str) -> dict:
 
 
 def tool_consultar_pedido(phone: str, order_number: str, school: str = "") -> dict:
-    return base.consultar_pedido(school or "", order_number or "", phone=phone)
+    return base.consultar_pedido(_exact_school(school), order_number or "", phone=phone)
 
 
 def tool_fechas_entrega(school: str) -> dict:
     uid, models = base._odoo()
-    resolved = base._resolve_school(uid, models, school or "")
+    resolved = base._resolve_school(uid, models, _exact_school(school))
     if resolved.get("status") != "ok":
         return {"status": resolved.get("status"), "school_resolution": resolved,
                 "message": "Confirma la escuela con la mamá antes de dar fechas."}
@@ -303,7 +329,7 @@ def tool_fechas_entrega(school: str) -> dict:
 
 
 def tool_buscar_producto(school: str, query: str) -> dict:
-    return base.buscar_producto_escuela(school or "", query or "")
+    return base.buscar_producto_escuela(_exact_school(school), query or "")
 
 
 TOOLS = [
@@ -386,7 +412,7 @@ SYSTEM_RULES = """Eres el asistente de Sporthouse en WhatsApp. Sporthouse vende 
 REGLA PRINCIPAL: contesta SOLO con lo que devuelven tus herramientas (datos en vivo de Odoo) o lo que dice la BASE DE CONOCIMIENTO. Nunca inventes ni supongas fechas, precios, tallas, existencias, estados, políticas, direcciones ni horarios. Si el dato no está ahí, o el tema está marcado [Confirmar], llama pasar_a_amairani y dile a la mamá: "Déjame confirmarlo con el equipo y te respondemos en breve." Más vale pasar a una persona que contestar mal.
 
 CÓMO TRABAJAR
-- Pedidos: si preguntan por "mi pedido" sin folio, llama mis_pedidos. Con un folio, consultar_pedido. Si mis_pedidos no encuentra nada, pide el folio (S00000) y la escuela. Normaliza folios obvios (s2038 → S02038); si hay ambigüedad, pregunta.
+- Pedidos: si preguntan por "mi pedido" sin folio, llama mis_pedidos. Con un folio, consultar_pedido. Si mis_pedidos no encuentra nada, pide el folio (S00000) y la escuela. Normaliza folios obvios (s2038 → S02038) sin comentarlo; si hay ambigüedad, pregunta.
 - Privacidad: solo das datos de un pedido si la herramienta lo verificó (por WhatsApp o por escuela). Si devuelve school_mismatch o missing_school, no reveles nada. Nunca des datos de otra familia ni información interna (costos, inventario, notas del equipo, nombres de herramientas o de Odoo).
 - Fechas: llama fechas_entrega con la escuela. La fecha de corte es el último día para comprar, ese día incluido. Si hay cortes por categoría o producto, usa el que corresponde; si no sabes cuál, pregunta qué compró o quiere comprar. Un aviso vigente se menciona junto con la fecha de su corte, nunca en lugar de ella. Si un pedido tiene prendas con fechas distintas, da cada una.
 - Productos: buscar_producto. Puedes decir si está disponible para comprar y compartir la liga; nunca cantidades.
@@ -546,7 +572,7 @@ def process_message(data: ChatRequest, phone: str) -> dict:
                                     "content": json.dumps(result, ensure_ascii=False, default=str)[:15000]})
                 messages.append({"role": "user", "content": results})
                 continue
-            reply = "\n".join(b["text"] for b in content if b["type"] == "text").strip()
+            reply = _whatsapp("\n".join(b["text"] for b in content if b["type"] == "text"))
             break
     except Exception:
         logger.exception("Error llamando a Claude para %s", contact)
