@@ -55,6 +55,9 @@ CLAUDE_FALLBACK_URL = (os.getenv("CLAUDE_FALLBACK_URL")
 HUMAN_TAG = (os.getenv("CLAUDE_HUMAN_TAG") or "Atención humana").strip()
 PAUSE_TYPES = {"prospecto", "cambio", "queja", "cancelacion", "pago", "pide_persona"}
 AMAIRANI_SUBSCRIBER_ID = (os.getenv("AMAIRANI_SUBSCRIBER_ID") or "").strip()
+AMAIRANI_PHONE = re.sub(r"\D", "", os.getenv("AMAIRANI_PHONE") or "")[-10:]
+LEARNED_TITLE = (os.getenv("CLAUDE_LEARNED_TITLE") or "Respuestas aprendidas").strip()
+CODE_RE = re.compile(r"^\s*#?\s*(P[0-9A-Z]{4})\b[\s:.,\-–]*", re.I)
 
 KNOWLEDGE_ROOT = (os.getenv("CLAUDE_KNOWLEDGE_ROOT") or "Agente Sporthouse").strip()
 UNANSWERED_TITLE = (os.getenv("CLAUDE_UNANSWERED_TITLE") or "Preguntas sin respuesta").strip()
@@ -150,41 +153,88 @@ def _knowledge() -> tuple[str, str]:
         return text, source
 
 
-def _log_unanswered(line: str) -> None:
-    """Agrega la pregunta al artículo "Preguntas sin respuesta" (lo crea si no existe)."""
+def _kcall(model, method, args, kw=None):
+    uid, models = base._odoo()
+    return models.execute_kw(base.ODOO_DB, uid, base.ODOO_PASSWORD, model, method, args, kw or {})
+
+
+def _root_article_id():
+    roots = _kcall("knowledge.article", "search_read",
+                   [[["name", "=", KNOWLEDGE_ROOT], ["active", "=", True]]], {"fields": ["id"], "limit": 1})
+    return roots[0]["id"] if roots else False
+
+
+def _child_article(title: str, intro: str) -> dict:
+    """Subartículo de "Agente Sporthouse" (lo crea si no existe)."""
+    root_id = _root_article_id()
+    domain = [["name", "=", title], ["active", "=", True]]
+    if root_id:
+        domain.append(["parent_id", "=", root_id])
+    found = _kcall("knowledge.article", "search_read", [domain], {"fields": ["id", "body"], "limit": 1})
+    if found:
+        return found[0]
+    values = {"name": title, "body": f"<p>{html.escape(intro)}</p><ul></ul>"}
+    if root_id:
+        values["parent_id"] = root_id
+    else:
+        values["internal_permission"] = "write"
+    new_id = _kcall("knowledge.article", "create", [values])
+    return {"id": new_id, "body": values["body"]}
+
+
+def _append_li(article: dict, text: str) -> None:
+    body = article.get("body") or ""
+    item = f"<li>{html.escape(text)}</li>"
+    if "</ul>" in body:
+        idx = body.rfind("</ul>")
+        body = body[:idx] + item + body[idx:]
+    else:
+        body += f"<ul>{item}</ul>"
+    _kcall("knowledge.article", "write", [[article["id"]], {"body": body}])
+
+
+UNANSWERED_INTRO = ("Preguntas que la IA no pudo contestar y le preguntó a Amairani. Cuando ella responde por WhatsApp "
+                    "con el código (#P…), la IA le contesta a la mamá y la quita de aquí.")
+LEARNED_INTRO = ("Respuestas que dio el equipo y la IA aprendió para próximas conversaciones. Corrige o borra "
+                 "las que no estén bien; la IA lee este artículo en unos 5 minutos.")
+
+
+def _pending_add(code: str, contact_id: str, name: str, school: str, order: str, question: str) -> None:
     try:
-        uid, models = base._odoo()
-        call = lambda model, method, args, kw=None: models.execute_kw(  # noqa: E731
-            base.ODOO_DB, uid, base.ODOO_PASSWORD, model, method, args, kw or {})
-        roots = call("knowledge.article", "search_read",
-                     [[["name", "=", KNOWLEDGE_ROOT], ["active", "=", True]]], {"fields": ["id"], "limit": 1})
-        root_id = roots[0]["id"] if roots else False
-        domain = [["name", "=", UNANSWERED_TITLE]]
-        if root_id:
-            domain.append(["parent_id", "=", root_id])
-        found = call("knowledge.article", "search_read", [domain], {"fields": ["id", "body"], "limit": 1})
-        item = f"<li>{html.escape(line)}</li>"
-        if found:
-            body = found[0].get("body") or ""
-            if "</ul>" in body:
-                idx = body.rfind("</ul>")
-                body = body[:idx] + item + body[idx:]
-            else:
-                body = body + f"<ul>{item}</ul>"
-            call("knowledge.article", "write", [[found[0]["id"]], {"body": body}])
-        else:
-            values = {
-                "name": UNANSWERED_TITLE,
-                "body": ("<p>Preguntas que la IA no pudo contestar. Escribe la respuesta correcta en el "
-                         f"artículo \"{KNOWLEDGE_ROOT}\" y bórrala de aquí.</p><ul>{item}</ul>"),
-            }
-            if root_id:
-                values["parent_id"] = root_id
-            else:
-                values["internal_permission"] = "write"
-            call("knowledge.article", "create", [values])
+        article = _child_article(UNANSWERED_TITLE, UNANSWERED_INTRO)
+        stamp = _today().strftime("%d/%m/%Y %H:%M")
+        _append_li(article, " | ".join([f"#{code}", stamp, school or "escuela sin confirmar", order or "sin folio",
+                                        f"contacto {contact_id}", name or "contacto", question.replace("\n", " ")]))
     except Exception:
-        logger.warning("No se pudo registrar la pregunta sin respuesta en Odoo", exc_info=True)
+        logger.warning("No se pudo registrar la pregunta pendiente en Odoo", exc_info=True)
+
+
+def _pending_take(code: str) -> Optional[dict]:
+    """Busca la pregunta #code en "Preguntas sin respuesta", la quita y regresa sus datos."""
+    article = _child_article(UNANSWERED_TITLE, UNANSWERED_INTRO)
+    body = article.get("body") or ""
+    for match in re.finditer(r"<li>(.*?)</li>", body, flags=re.S):
+        text = html.unescape(re.sub(r"<[^>]+>", "", match.group(1))).strip()
+        if not text.upper().startswith(f"#{code.upper()} |"):
+            continue
+        parts = [x.strip() for x in text.split(" | ")]
+        if len(parts) < 7:
+            return None
+        _kcall("knowledge.article", "write",
+               [[article["id"]], {"body": body[:match.start()] + body[match.end():]}])
+        return {"code": code, "fecha": parts[1], "school": parts[2], "order": parts[3],
+                "contact_id": parts[4].replace("contacto", "").strip(), "name": parts[5],
+                "question": " | ".join(parts[6:])}
+    return None
+
+
+def _learned_add(school: str, question: str, answer: str) -> None:
+    try:
+        article = _child_article(LEARNED_TITLE, LEARNED_INTRO)
+        scope = school if school and "sin confirmar" not in school else "Todas las escuelas"
+        _append_li(article, f"{scope} · P: {question} · R: {answer}")
+    except Exception:
+        logger.warning("No se pudo guardar la respuesta aprendida", exc_info=True)
 
 
 # ----------------------------------------------------------------------
@@ -493,11 +543,16 @@ CUÁNDO PASAR A UNA PERSONA (pasar_a_amairani), y solo entonces:
 7. sin_respuesta: después de buscar con tus herramientas, la pregunta no se puede contestar con los datos ni con la base de conocimiento.
 Después de llamarla, despídete en un mensaje corto: alguien del equipo le escribe en breve. No nombres a Amairani ni prometas tiempos.
 
-FORMATO (WhatsApp)
-- Español de México, cálido y breve; tutea y usa el nombre si lo tienes. Si te escriben en inglés (común en Eton y Edron), contesta en inglés.
-- Mensajes cortos. Negritas con un solo asterisco (*así*). Sin títulos, sin tablas, sin markdown de ligas: pega la liga tal cual.
-- Estado de un pedido: "📦 *Pedido S00000* · Escuela", el estado, y por paquete su estado y fecha (entregado / listo para recoger / fecha estimada) con sus productos en una línea; al final la liga de detalle si viene. Si solo hay un paquete, no lo numeres. Omite lo que venga vacío.
-- Cierra, cuando aplique, ofreciendo ayuda en una frase corta. Un solo mensaje por respuesta."""
+FORMATO (WhatsApp): CORTO Y AL GRANO
+- Contesta solo lo que preguntó, sin rodeos ni explicaciones de más. Máximo 4 líneas cortas (unas 60 palabras); un estado de pedido o una lista de ligas puede ocupar un poco más.
+- Nada de saludos largos, disculpas repetidas, resúmenes de lo que ya dijiste ni "te soy honesto". Usa el nombre a lo mucho una vez.
+- Si necesitas un dato, haz UNA sola pregunta, al final.
+- No cierres con "¿Te ayudo con algo más?" en cada mensaje; solo cuando terminaste de resolver.
+- Español de México, cálido; tutea. Si te escriben en inglés (común en Eton y Edron), contesta en inglés.
+- Negritas con un solo asterisco (*así*) solo para lo importante (folio, fecha, precio). Sin títulos ni tablas; pega las ligas tal cual.
+- Estado de un pedido: "📦 *Pedido S00000* · Escuela", el estado y la fecha (entregado / listo para recoger / fecha estimada), productos en una línea y la liga. Si solo hay un paquete, no lo numeres.
+- Compras: la liga del producto con su precio, y en una línea cómo comprarlo y cuándo llega. No expliques todos los pasos si no los pidió.
+"""
 
 
 # ----------------------------------------------------------------------
@@ -729,28 +784,113 @@ def _deliver(data: ChatRequest, info: dict, result: dict) -> None:
 
     name = " ".join(x for x in (info.get("first_name"), info.get("last_name")) if x) or data.first_name or "Sin nombre"
     phone = info.get("whatsapp_phone") or info.get("phone") or ""
-    tipos = {"sin_respuesta": "Sin respuesta", "prospecto": "Prospecto", "cambio": "Cambio", "queja": "Queja",
-             "cancelacion": "Cancelación", "pago": "Pago", "pide_persona": "Pide una persona", "otro": "Otro"}
-    tipo = tipos.get(escalation.get("tipo"), escalation.get("tipo") or "Otro")
-    if AMAIRANI_SUBSCRIBER_ID.isdigit():
-        aviso = (f"🔔 *Conversación para ti* · {tipo}\n"
-                 f"{name} {phone}\n"
-                 f"Escuela: {result.get('school') or 'sin confirmar'}\n"
-                 f"Pide: {escalation.get('pregunta')}\n"
-                 f"Motivo: {escalation.get('motivo')}\n"
-                 + ("Contéstale desde el Inbox de ManyChat y quítale la etiqueta "
-                    f"\"{HUMAN_TAG}\" cuando termines para que la IA vuelva a contestar."
-                    if escalation.get("tipo") in PAUSE_TYPES else
-                    "Contéstale esta pregunta desde el Inbox; la IA sigue atendiendo lo demás."))
-        try:
-            _send_text(int(AMAIRANI_SUBSCRIBER_ID), aviso)
-        except Exception:
-            logger.warning("No se pudo mandar el aviso a Amairani (¿fuera de la ventana de 24 h?)", exc_info=True)
+    tipos = {"sin_respuesta": "Pregunta", "prospecto": "Prospecto", "cambio": "Cambio", "queja": "Queja",
+             "cancelacion": "Cancelación", "pago": "Pago", "pide_persona": "Pide una persona"}
+    tipo = escalation.get("tipo") or "sin_respuesta"
+    school = result.get("school") or "escuela sin confirmar"
+    order = result.get("order_number") or "sin folio"
+    if tipo == "sin_respuesta":
+        code = "P" + _base36(int(time.time()) // 7)[-4:].upper().rjust(4, "0")
+        _pending_add(code, str(data.contact_id), name, school, order, escalation.get("pregunta") or "")
+        aviso = (f"❓ *Pregunta #{code}*\n{name} {phone}\nEscuela: {school} · Pedido: {order}\n"
+                 f"Pregunta: {escalation.get('pregunta')}\n\n"
+                 f"Contesta aquí empezando con *#{code}* y tu respuesta. La IA se la manda a la mamá y la aprende.")
+    else:
+        aviso = (f"🔔 *{tipos.get(tipo, tipo)}* · {name} {phone}\nEscuela: {school} · Pedido: {order}\n"
+                 f"Pide: {escalation.get('pregunta')}\nMotivo: {escalation.get('motivo')}\n"
+                 f"Atiéndela desde el Inbox de ManyChat y quítale la etiqueta \"{HUMAN_TAG}\" al terminar.")
+    _notify_amairani(aviso)
 
-    if escalation.get("tipo") == "sin_respuesta":
-        stamp = _today().strftime("%d/%m/%Y %H:%M")
-        _log_unanswered(f"{stamp} · {result.get('school') or 'escuela sin confirmar'} · "
-                        f"{escalation.get('pregunta')} · ({data.first_name or 'contacto'})")
+
+def _base36(n: int) -> str:
+    chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    out = ""
+    while n:
+        n, r = divmod(n, 36)
+        out = chars[r] + out
+    return out or "0"
+
+
+_AMAIRANI_CACHE: dict[str, Any] = {"id": None, "ts": 0.0}
+
+
+def _amairani_subscriber() -> Optional[int]:
+    if AMAIRANI_SUBSCRIBER_ID.isdigit():
+        return int(AMAIRANI_SUBSCRIBER_ID)
+    if not AMAIRANI_PHONE:
+        return None
+    if _AMAIRANI_CACHE["id"] and time.time() - _AMAIRANI_CACHE["ts"] < 3600:
+        return _AMAIRANI_CACHE["id"]
+    for candidate in (f"+52{AMAIRANI_PHONE}", f"+521{AMAIRANI_PHONE}", f"52{AMAIRANI_PHONE}"):
+        try:
+            response = requests.get(
+                f"{base.MANYCHAT_API}/fb/subscriber/findBySystemField", params={"phone": candidate},
+                headers={"Authorization": f"Bearer {base.MANYCHAT_API_KEY}"}, timeout=8)
+            data = (response.json() or {}).get("data")
+            found = data[0] if isinstance(data, list) and data else data if isinstance(data, dict) else None
+            if found and found.get("id"):
+                _AMAIRANI_CACHE.update({"id": int(found["id"]), "ts": time.time()})
+                return _AMAIRANI_CACHE["id"]
+        except Exception:
+            logger.warning("No se pudo buscar a Amairani en ManyChat", exc_info=True)
+    return None
+
+
+def _notify_amairani(text: str) -> bool:
+    subscriber = _amairani_subscriber()
+    if not subscriber:
+        logger.warning("Amairani no está configurada (AMAIRANI_PHONE / AMAIRANI_SUBSCRIBER_ID)")
+        return False
+    try:
+        _send_text(subscriber, text)
+        return True
+    except Exception:
+        logger.warning("No se pudo avisar a Amairani (¿pasaron más de 24 h desde su último mensaje?)", exc_info=True)
+        return False
+
+
+ANSWER_PROMPT = """Eres el asistente de Sporthouse en WhatsApp. Una mamá hizo una pregunta que no sabías y la persona del equipo (Amairani) ya respondió. Redacta el mensaje para la mamá usando SOLO lo que dijo el equipo: corto (máximo 3 líneas), cálido, en el idioma de la mamá, sin mencionar a Amairani ni que "el equipo te pidió decir". Además decide si la respuesta sirve para otras mamás (información general de la escuela, productos, entregas, políticas) o si es solo de este caso (su pedido, su pago, algo personal).
+Responde SOLO con JSON: {"mensaje": "...", "general": true|false, "pregunta_general": "la pregunta escrita de forma general", "respuesta_general": "la respuesta escrita de forma general, sin datos de la mamá"}"""
+
+
+def _handle_amairani_answer(code: str, answer: str) -> None:
+    pending = _pending_take(code)
+    if not pending:
+        _notify_amairani(f"No encontré la pregunta #{code} pendiente (¿ya se contestó o el código está mal?).")
+        return
+    contact_id = pending["contact_id"]
+    history = _history_get(contact_id)
+    convo = "\n".join(f"{m['role']}: {m['content']}" for m in history[-6:] if isinstance(m.get("content"), str))
+    user_msg = (f"Escuela: {pending['school']} · Pedido: {pending['order']}\n"
+                f"Pregunta de la mamá ({pending['name']}): {pending['question']}\n"
+                f"Conversación reciente:\n{convo or '(sin historial)'}\n\n"
+                f"Respuesta del equipo: {answer}")
+    parsed = {}
+    try:
+        response = _client().messages.create(
+            model=ANTHROPIC_MODEL, max_tokens=600, system=ANSWER_PROMPT,
+            messages=[{"role": "user", "content": user_msg}])
+        raw = "".join(b.text for b in response.content if getattr(b, "type", "") == "text").strip()
+        raw = raw[raw.find("{"): raw.rfind("}") + 1]
+        parsed = json.loads(raw) if raw else {}
+    except Exception:
+        logger.exception("No se pudo redactar la respuesta de Amairani")
+    message = _whatsapp(parsed.get("mensaje") or answer)
+    try:
+        _send_text(int(contact_id), message)
+    except Exception:
+        logger.exception("No se pudo mandar la respuesta a la mamá %s", contact_id)
+        _notify_amairani(f"⚠️ No pude mandarle la respuesta de #{code} a {pending['name']} "
+                         "(quizá pasaron más de 24 h). Contéstale desde el Inbox de ManyChat.")
+        return
+    _history_add(contact_id, "(respuesta del equipo a su pregunta)", message)
+    learned = bool(parsed.get("general"))
+    if learned:
+        _learned_add(pending["school"], parsed.get("pregunta_general") or pending["question"],
+                     parsed.get("respuesta_general") or answer)
+    _notify_amairani(f"✅ Le respondí a {pending['name']}:\n«{message}»\n"
+                     + ("📚 Lo guardé para responder igual a otras mamás." if learned
+                        else "Solo para este caso (no lo guardé como respuesta general)."))
 
 
 def _has_human_tag(info: dict) -> bool:
@@ -761,6 +901,11 @@ def _run_async(data: ChatRequest) -> None:
     try:
         with base._contact_lock(data):
             info = _mc_info(str(data.contact_id))
+            sender = base._phone10(info.get("whatsapp_phone") or info.get("phone"))
+            match = CODE_RE.match(data.message or "")
+            if AMAIRANI_PHONE and sender == AMAIRANI_PHONE and match:
+                _handle_amairani_answer(match.group(1).upper(), (data.message or "")[match.end():].strip())
+                return
             if _has_human_tag(info):
                 logger.info("Contacto %s con etiqueta %s: la IA no contesta", data.contact_id, HUMAN_TAG)
                 return
@@ -782,7 +927,7 @@ def _claude_enabled_for(contact_id: str) -> tuple[bool, dict]:
         return True, {}
     info = _mc_info(contact_id)
     phone = base._phone10(info.get("whatsapp_phone") or info.get("phone"))
-    return bool(phone and phone in CLAUDE_TEST_PHONES), info
+    return bool(phone and (phone in CLAUDE_TEST_PHONES or phone == AMAIRANI_PHONE)), info
 
 
 def _forward_to_fallback(body: dict) -> dict:
@@ -839,4 +984,4 @@ def health():
     return {"status": "ok", "model": ANTHROPIC_MODEL, "anthropic_key": bool(ANTHROPIC_API_KEY),
             "route_mode": CLAUDE_ROUTE_MODE, "test_phones": len(CLAUDE_TEST_PHONES),
             "knowledge_source": source, "knowledge_chars": len(text),
-            "human_tag": HUMAN_TAG, "amairani_configured": AMAIRANI_SUBSCRIBER_ID.isdigit()}
+            "human_tag": HUMAN_TAG, "amairani_configured": bool(AMAIRANI_SUBSCRIBER_ID.isdigit() or AMAIRANI_PHONE)}
