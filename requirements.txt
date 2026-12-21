@@ -2,3 +2,4 @@ fastapi
 uvicorn
 requests
 openai>=2.0.0,<3
+anthropic>=0.60

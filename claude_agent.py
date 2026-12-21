@@ -1,0 +1,695 @@
+"""
+Agente Sporthouse con Claude (Anthropic) para WhatsApp vía ManyChat.
+
+Reemplaza a la IA con OpenAI de ai_chat.py, reutilizando sus consultas a Odoo
+(pedidos, escuelas, productos). Diferencias principales:
+- Consulta en vivo las Reglas de entrega (x_regla_entrega) para cortes y fechas.
+- Busca los pedidos de la mamá por su teléfono de WhatsApp (sin que dé el folio).
+- La base de conocimiento sale de Knowledge de Odoo (artículo "Agente Sporthouse" y
+  sus subartículos), con respaldo en knowledge/base_sporthouse.md.
+- Si no sabe, no inventa: pasa la conversación a Amairani (etiqueta en ManyChat,
+  aviso por WhatsApp y registro en "Preguntas sin respuesta").
+
+Endpoints:
+- POST /claude/chat_async  -> lo llama ManyChat (mismo cuerpo que /chat_async).
+- POST /claude/chat        -> pruebas; requiere el encabezado x-test-key.
+- GET  /claude/health      -> estado, modelo y de dónde sale la base de conocimiento.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import logging
+import os
+import re
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+import requests
+from fastapi import APIRouter, Header
+
+import ai_chat as base
+from ai_chat import ChatRequest
+
+logger = logging.getLogger("sporthouse-claude")
+router = APIRouter(prefix="/claude")
+
+ANTHROPIC_API_KEY = (os.getenv("ANTHROPIC_API_KEY") or "").strip()
+ANTHROPIC_MODEL = (os.getenv("ANTHROPIC_MODEL") or "claude-haiku-5-5").strip()
+CLAUDE_MAX_TOKENS = int(os.getenv("CLAUDE_MAX_TOKENS", "1500"))
+CLAUDE_MAX_ROUNDS = int(os.getenv("CLAUDE_MAX_ROUNDS", "8"))
+CLAUDE_TEST_KEY = (os.getenv("CLAUDE_TEST_KEY") or "").strip()
+
+HUMAN_TAG = (os.getenv("CLAUDE_HUMAN_TAG") or "Atención humana").strip()
+AMAIRANI_SUBSCRIBER_ID = (os.getenv("AMAIRANI_SUBSCRIBER_ID") or "").strip()
+
+KNOWLEDGE_ROOT = (os.getenv("CLAUDE_KNOWLEDGE_ROOT") or "Agente Sporthouse").strip()
+UNANSWERED_TITLE = (os.getenv("CLAUDE_UNANSWERED_TITLE") or "Preguntas sin respuesta").strip()
+KNOWLEDGE_FILE = Path(__file__).parent / "knowledge" / "base_sporthouse.md"
+KNOWLEDGE_TTL = 300
+
+HISTORY_TTL = 12 * 3600
+HISTORY_MAX_MESSAGES = 16
+
+MX_TZ = timezone(timedelta(hours=-6))  # Ciudad de México, sin horario de verano.
+
+
+# ----------------------------------------------------------------------
+# Utilidades
+# ----------------------------------------------------------------------
+
+def _today() -> datetime:
+    return datetime.now(MX_TZ)
+
+
+def _m2o(value) -> Optional[str]:
+    return value[1] if isinstance(value, (list, tuple)) and len(value) > 1 else None
+
+
+def _html_to_text(value: Optional[str]) -> str:
+    """HTML de Knowledge a texto plano conservando títulos, listas y tablas."""
+    if not value:
+        return ""
+    text = str(value)
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", "", text)
+    text = re.sub(r"(?i)<h([1-6])[^>]*>", lambda m: "\n" + "#" * int(m.group(1)) + " ", text)
+    text = re.sub(r"(?i)<li[^>]*>", "\n- ", text)
+    text = re.sub(r"(?i)<(td|th)[^>]*>", " | ", text)
+    text = re.sub(r"(?i)<br\s*/?>|</(p|div|h[1-6]|tr|ul|ol|table)>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n\s*\n+", "\n\n", text)
+    return text.strip()
+
+
+# ----------------------------------------------------------------------
+# Base de conocimiento: Knowledge de Odoo, con respaldo en archivo
+# ----------------------------------------------------------------------
+
+_KNOWLEDGE_CACHE: dict[str, Any] = {"ts": 0.0, "text": "", "source": None}
+_KNOWLEDGE_LOCK = threading.Lock()
+
+
+def _knowledge_from_odoo() -> str:
+    uid, models = base._odoo()
+    roots = models.execute_kw(
+        base.ODOO_DB, uid, base.ODOO_PASSWORD, "knowledge.article", "search_read",
+        [[["name", "=", KNOWLEDGE_ROOT], ["active", "=", True]]],
+        {"fields": ["id", "name", "body"], "limit": 1},
+    )
+    if not roots:
+        return ""
+    root = roots[0]
+    children = models.execute_kw(
+        base.ODOO_DB, uid, base.ODOO_PASSWORD, "knowledge.article", "search_read",
+        [[["parent_id", "child_of", root["id"]], ["id", "!=", root["id"]],
+          ["active", "=", True], ["name", "!=", UNANSWERED_TITLE]]],
+        {"fields": ["id", "name", "body", "sequence"], "order": "sequence, id", "limit": 100},
+    ) or []
+    parts = [_html_to_text(root.get("body"))]
+    for child in children:
+        body = _html_to_text(child.get("body"))
+        if body:
+            parts.append(f"# {child.get('name') or ''}\n{body}")
+    return "\n\n".join(p for p in parts if p).strip()
+
+
+def _knowledge() -> tuple[str, str]:
+    now = time.time()
+    with _KNOWLEDGE_LOCK:
+        if _KNOWLEDGE_CACHE["text"] and now - _KNOWLEDGE_CACHE["ts"] < KNOWLEDGE_TTL:
+            return _KNOWLEDGE_CACHE["text"], _KNOWLEDGE_CACHE["source"]
+        text, source = "", None
+        try:
+            text = _knowledge_from_odoo()
+            source = "odoo" if text else None
+        except Exception:
+            logger.warning("No se pudo leer Knowledge de Odoo; uso el archivo", exc_info=True)
+        if not text:
+            try:
+                text = KNOWLEDGE_FILE.read_text(encoding="utf-8")
+                source = "archivo"
+            except Exception:
+                logger.exception("No se pudo leer la base de conocimiento en archivo")
+                text, source = "", "ninguna"
+        _KNOWLEDGE_CACHE.update({"ts": now, "text": text, "source": source})
+        return text, source
+
+
+def _log_unanswered(line: str) -> None:
+    """Agrega la pregunta al artículo "Preguntas sin respuesta" (lo crea si no existe)."""
+    try:
+        uid, models = base._odoo()
+        call = lambda model, method, args, kw=None: models.execute_kw(  # noqa: E731
+            base.ODOO_DB, uid, base.ODOO_PASSWORD, model, method, args, kw or {})
+        roots = call("knowledge.article", "search_read",
+                     [[["name", "=", KNOWLEDGE_ROOT], ["active", "=", True]]], {"fields": ["id"], "limit": 1})
+        root_id = roots[0]["id"] if roots else False
+        domain = [["name", "=", UNANSWERED_TITLE]]
+        if root_id:
+            domain.append(["parent_id", "=", root_id])
+        found = call("knowledge.article", "search_read", [domain], {"fields": ["id", "body"], "limit": 1})
+        item = f"<li>{html.escape(line)}</li>"
+        if found:
+            body = found[0].get("body") or ""
+            if "</ul>" in body:
+                idx = body.rfind("</ul>")
+                body = body[:idx] + item + body[idx:]
+            else:
+                body = body + f"<ul>{item}</ul>"
+            call("knowledge.article", "write", [[found[0]["id"]], {"body": body}])
+        else:
+            values = {
+                "name": UNANSWERED_TITLE,
+                "body": ("<p>Preguntas que la IA no pudo contestar. Escribe la respuesta correcta en el "
+                         f"artículo \"{KNOWLEDGE_ROOT}\" y bórrala de aquí.</p><ul>{item}</ul>"),
+            }
+            if root_id:
+                values["parent_id"] = root_id
+            else:
+                values["internal_permission"] = "write"
+            call("knowledge.article", "create", [values])
+    except Exception:
+        logger.warning("No se pudo registrar la pregunta sin respuesta en Odoo", exc_info=True)
+
+
+# ----------------------------------------------------------------------
+# Herramientas (todas de solo lectura en Odoo)
+# ----------------------------------------------------------------------
+
+def tool_mis_pedidos(phone: str) -> dict:
+    caller = base._phone10(phone)
+    if not caller:
+        return {"status": "sin_telefono",
+                "message": "No hay teléfono verificado. Pide el folio del pedido (S00000) y la escuela."}
+    uid, models = base._odoo()
+    call = lambda model, method, args, kw=None: models.execute_kw(  # noqa: E731
+        base.ODOO_DB, uid, base.ODOO_PASSWORD, model, method, args, kw or {})
+    partners = call("res.partner", "search_read",
+                    [[["phone", "ilike", caller[-8:]]]], {"fields": ["id", "phone"], "limit": 50}) or []
+    partner_ids = [p["id"] for p in partners if base._phone10(p.get("phone")) == caller]
+    if not partner_ids:
+        return {"status": "sin_pedidos",
+                "message": "No hay pedidos con este WhatsApp. Pide el folio (S00000) y la escuela."}
+    orders = call("sale.order", "search_read",
+                  [[["state", "in", ["sale", "done"]],
+                    "|", ["partner_id", "in", partner_ids], ["partner_shipping_id", "in", partner_ids]]],
+                  {"fields": ["id", "name", "date_order", "website_id", "amount_total"],
+                   "order": "date_order desc", "limit": 10}) or []
+    if not orders:
+        return {"status": "sin_pedidos",
+                "message": "No hay pedidos confirmados con este WhatsApp. Pide el folio (S00000) y la escuela."}
+    line_domain = [["order_id", "in", [o["id"] for o in orders]], ["display_type", "=", False]]
+    if "is_delivery" in base._available_fields(uid, models, "sale.order.line"):
+        line_domain.append(["is_delivery", "=", False])
+    lines = call("sale.order.line", "search_read", [line_domain],
+                 {"fields": ["order_id", "name", "product_uom_qty"], "limit": 200}) or []
+    by_order: dict[int, list[str]] = {}
+    for line in lines:
+        oid = line["order_id"][0] if line.get("order_id") else None
+        name = (line.get("name") or "").split("\n")[0].strip()
+        if oid and name:
+            by_order.setdefault(oid, []).append(name)
+    result = []
+    for order in orders:
+        result.append({
+            "folio": order["name"],
+            "fecha_compra": base._fmt_fecha(order.get("date_order")),
+            "tienda": _m2o(order.get("website_id")),
+            "total": order.get("amount_total"),
+            "productos": by_order.get(order["id"], [])[:6],
+        })
+    return {"status": "ok", "verificado_por": "telefono", "pedidos": result,
+            "message": "Para el estado y la entrega de uno, llama consultar_pedido con su folio."}
+
+
+def tool_consultar_pedido(phone: str, order_number: str, school: str = "") -> dict:
+    return base.consultar_pedido(school or "", order_number or "", phone=phone)
+
+
+def tool_fechas_entrega(school: str) -> dict:
+    uid, models = base._odoo()
+    resolved = base._resolve_school(uid, models, school or "")
+    if resolved.get("status") != "ok":
+        return {"status": resolved.get("status"), "school_resolution": resolved,
+                "message": "Confirma la escuela con la mamá antes de dar fechas."}
+    website_id = resolved.get("website_id")
+    today = _today().date()
+    rules = models.execute_kw(
+        base.ODOO_DB, uid, base.ODOO_PASSWORD, "x_regla_entrega", "search_read",
+        [[["x_active", "=", True], "|", ["x_website_id", "=", website_id], ["x_website_id", "=", False]]],
+        {"fields": ["x_name", "x_nota", "x_comprar_antes", "x_entrega_desde", "x_entrega_hasta",
+                    "x_website_id", "x_categ_id", "x_product_tmpl_id", "x_dias_min", "x_dias_max",
+                    "x_aviso", "x_sequence"],
+         "order": "x_comprar_antes asc, x_sequence asc", "limit": 300},
+    ) or []
+
+    def aplica_a(rule):
+        if rule.get("x_product_tmpl_id"):
+            return f"Producto: {_m2o(rule['x_product_tmpl_id'])}"
+        if rule.get("x_categ_id"):
+            return f"Categoría: {_m2o(rule['x_categ_id'])}"
+        if rule.get("x_website_id"):
+            return "Toda la tienda"
+        return "Todas las escuelas"
+
+    cortes: dict[str, list] = {}
+    avisos, plazos = [], []
+    for rule in rules:
+        corte = rule.get("x_comprar_antes")
+        corte_date = datetime.strptime(corte, "%Y-%m-%d").date() if corte else None
+        if rule.get("x_aviso"):
+            if corte_date is None or corte_date >= today:
+                avisos.append({"aplica_a": aplica_a(rule), "texto": rule.get("x_nota"),
+                               "texto_corto": rule.get("x_name"),
+                               "aplica_a_compras_hasta": base._fmt_fecha(corte)})
+            continue
+        if not corte_date:
+            plazos.append({"aplica_a": aplica_a(rule), "dias_habiles_min": rule.get("x_dias_min"),
+                           "dias_habiles_max": rule.get("x_dias_max"), "nota": rule.get("x_nota") or None})
+            continue
+        if corte_date < today:
+            continue
+        key = aplica_a(rule)
+        if len(cortes.setdefault(key, [])) >= 3:
+            continue
+        cortes[key].append({
+            "comprar_hasta_incluido": base._fmt_fecha(corte),
+            "entrega_desde": base._fmt_fecha(rule.get("x_entrega_desde")),
+            "entrega_hasta": base._fmt_fecha(rule.get("x_entrega_hasta")),
+            "nota": rule.get("x_nota") or None,
+        })
+
+    return {
+        "status": "ok",
+        "escuela": resolved.get("canonical_school"),
+        "tienda": resolved.get("parent_website") or resolved.get("canonical_school"),
+        "hoy": today.strftime("%d/%m/%Y"),
+        "proximos_cortes": cortes,
+        "plazos_en_dias_habiles": plazos,
+        "avisos_vigentes": avisos,
+        "como_leerlo": (
+            "Cada corte: quien compra hasta esa fecha (incluida) recibe en las fechas de entrega del corte. "
+            "Si hay cortes por categoría o producto, usa el que corresponde a lo que compró o quiere comprar; "
+            "si no sabes cuál, pregunta. Sin cortes, aplica el plazo en días hábiles. "
+            "Los avisos vigentes se mencionan junto con la fecha del corte, nunca en lugar de ella."
+        ),
+    }
+
+
+def tool_buscar_producto(school: str, query: str) -> dict:
+    return base.buscar_producto_escuela(school or "", query or "")
+
+
+TOOLS = [
+    {
+        "name": "mis_pedidos",
+        "description": (
+            "Lista los pedidos confirmados ligados al WhatsApp verificado de quien escribe (folio, fecha, "
+            "tienda, productos). Úsala cuando pregunten por 'mi pedido' sin dar folio, o para saber qué compró."
+        ),
+        "input_schema": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "consultar_pedido",
+        "description": (
+            "Estado, paquetes, fechas estimadas y liga de detalle de un pedido por folio (S00000). Si el WhatsApp "
+            "coincide con el del pedido se verifica solo; si devuelve missing_school, pregunta la escuela y vuelve "
+            "a llamarla con ella. No reveles nada si devuelve school_mismatch."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "order_number": {"type": "string", "description": "Folio, por ejemplo S02038."},
+                "school": {"type": "string", "description": "Escuela si ya se sabe; vacío si no."},
+            },
+            "required": ["order_number"],
+        },
+    },
+    {
+        "name": "fechas_entrega",
+        "description": (
+            "Cortes de compra, fechas de entrega, plazos y avisos vigentes de una escuela, leídos en vivo de "
+            "Reglas de entrega. Úsala para '¿cuándo llega?', '¿hasta cuándo puedo comprar?' o fechas de entrega."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"school": {"type": "string", "description": "Escuela de la mamá."}},
+            "required": ["school"],
+        },
+    },
+    {
+        "name": "buscar_producto",
+        "description": (
+            "Busca en la tienda de la escuela un producto o prenda: nombre, precio, tallas y la liga para comprar. "
+            "No da cantidades de inventario."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "school": {"type": "string", "description": "Escuela de la mamá."},
+                "query": {"type": "string", "description": "Qué busca: prenda, deporte, talla, etc."},
+            },
+            "required": ["school", "query"],
+        },
+    },
+    {
+        "name": "pasar_a_amairani",
+        "description": (
+            "Pasa la conversación a Amairani (persona del equipo). Úsala cuando no tengas la respuesta en las "
+            "herramientas ni en la base de conocimiento, o el tema esté marcado [Confirmar]; para cambios, quejas, "
+            "defectos, pedidos incompletos o equivocados, cancelaciones o problemas de pago; para prospectos "
+            "(presupuestos, equipos, escuelas nuevas, eventos: alguien que no es mamá de una tienda Sporthouse); "
+            "o si piden hablar con una persona."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "tipo": {"type": "string", "enum": [
+                    "sin_respuesta", "prospecto", "cambio", "queja", "cancelacion", "pago", "pide_persona", "otro"]},
+                "pregunta": {"type": "string", "description": "Lo que pidió la mamá, en una línea."},
+                "motivo": {"type": "string", "description": "Por qué pasa a una persona, en una línea."},
+            },
+            "required": ["tipo", "pregunta", "motivo"],
+        },
+    },
+]
+
+
+SYSTEM_RULES = """Eres el asistente de Sporthouse en WhatsApp. Sporthouse vende uniformes escolares y deportivos, con una tienda en línea por escuela. Hablas con mamás y papás.
+
+REGLA PRINCIPAL: contesta SOLO con lo que devuelven tus herramientas (datos en vivo de Odoo) o lo que dice la BASE DE CONOCIMIENTO. Nunca inventes ni supongas fechas, precios, tallas, existencias, estados, políticas, direcciones ni horarios. Si el dato no está ahí, o el tema está marcado [Confirmar], llama pasar_a_amairani y dile a la mamá: "Déjame confirmarlo con el equipo y te respondemos en breve." Más vale pasar a una persona que contestar mal.
+
+CÓMO TRABAJAR
+- Pedidos: si preguntan por "mi pedido" sin folio, llama mis_pedidos. Con un folio, consultar_pedido. Si mis_pedidos no encuentra nada, pide el folio (S00000) y la escuela. Normaliza folios obvios (s2038 → S02038); si hay ambigüedad, pregunta.
+- Privacidad: solo das datos de un pedido si la herramienta lo verificó (por WhatsApp o por escuela). Si devuelve school_mismatch o missing_school, no reveles nada. Nunca des datos de otra familia ni información interna (costos, inventario, notas del equipo, nombres de herramientas o de Odoo).
+- Fechas: llama fechas_entrega con la escuela. La fecha de corte es el último día para comprar, ese día incluido. Si hay cortes por categoría o producto, usa el que corresponde; si no sabes cuál, pregunta qué compró o quiere comprar. Un aviso vigente se menciona junto con la fecha de su corte, nunca en lugar de ella. Si un pedido tiene prendas con fechas distintas, da cada una.
+- Productos: buscar_producto. Puedes decir si está disponible para comprar y compartir la liga; nunca cantidades.
+- Escuela: si la respuesta depende de la escuela y no la sabes, pregúntala una sola vez. Si la escribe mal y se parece a una de la lista, confirma "¿Te refieres a X?".
+- Cambios: no hay reembolsos en dinero, solo cambios; las prendas personalizadas (estampadas) no tienen cambio ni devolución. Cualquier solicitud de cambio pasa a Amairani.
+- Prospectos (presupuestos, equipos, escuelas nuevas, eventos): no cotizas; dices que alguien del equipo los atiende y llamas pasar_a_amairani con tipo prospecto.
+- Después de llamar pasar_a_amairani, despídete con un mensaje corto diciendo que alguien del equipo le escribe en breve. No prometas tiempos.
+
+FORMATO (WhatsApp)
+- Español de México, cálido y breve; tutea y usa el nombre si lo tienes. Si te escriben en inglés (común en Eton y Edron), contesta en inglés.
+- Mensajes cortos. Negritas con un solo asterisco (*así*). Sin títulos, sin tablas, sin markdown de ligas: pega la liga tal cual.
+- Estado de un pedido: "📦 *Pedido S00000* · Escuela", el estado, y por paquete su estado y fecha (entregado / listo para recoger / fecha estimada) con sus productos en una línea; al final la liga de detalle si viene. Omite lo que venga vacío.
+- Cierra, cuando aplique, ofreciendo ayuda en una frase corta. Un solo mensaje por respuesta."""
+
+
+# ----------------------------------------------------------------------
+# Memoria corta por contacto
+# ----------------------------------------------------------------------
+
+_HISTORY: dict[str, dict] = {}
+_HISTORY_LOCK = threading.Lock()
+
+
+def _history_get(contact_id: str) -> list:
+    with _HISTORY_LOCK:
+        item = _HISTORY.get(contact_id)
+        if not item or time.time() - item["ts"] > HISTORY_TTL:
+            _HISTORY.pop(contact_id, None)
+            return []
+        return list(item["messages"])
+
+
+def _history_add(contact_id: str, user_text: str, reply: str) -> None:
+    with _HISTORY_LOCK:
+        now = time.time()
+        for key in [k for k, v in _HISTORY.items() if now - v["ts"] > HISTORY_TTL]:
+            _HISTORY.pop(key, None)
+        item = _HISTORY.setdefault(contact_id, {"ts": now, "messages": []})
+        item["messages"] += [{"role": "user", "content": user_text},
+                             {"role": "assistant", "content": reply}]
+        item["messages"] = item["messages"][-HISTORY_MAX_MESSAGES:]
+        item["ts"] = now
+
+
+# ----------------------------------------------------------------------
+# Claude
+# ----------------------------------------------------------------------
+
+_CLIENT = None
+_CLIENT_LOCK = threading.Lock()
+
+
+def _client():
+    global _CLIENT
+    with _CLIENT_LOCK:
+        if _CLIENT is None:
+            import anthropic
+            _CLIENT = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY, timeout=60.0, max_retries=2)
+        return _CLIENT
+
+
+def _block_to_dict(block) -> Optional[dict]:
+    kind = getattr(block, "type", None)
+    if kind == "text":
+        return {"type": "text", "text": block.text}
+    if kind == "tool_use":
+        return {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
+    return None
+
+
+def _context_block(data: ChatRequest, phone_verified: bool) -> str:
+    try:
+        uid, models = base._odoo()
+        schools = ", ".join(base._school_names(uid, models)[:40])
+    except Exception:
+        schools = "(no disponible)"
+    now = _today()
+    parts = [
+        f"Hoy es {now.strftime('%d/%m/%Y')} (hora de Ciudad de México {now.strftime('%H:%M')}).",
+        f"Nombre en WhatsApp: {data.first_name or 'desconocido'}.",
+        f"WhatsApp verificado: {'sí' if phone_verified else 'no'}.",
+        f"Escuela guardada de conversaciones anteriores: {data.school or 'ninguna'}.",
+        f"Último folio mencionado: {data.order_number or 'ninguno'}.",
+        f"Escuelas configuradas: {schools}.",
+    ]
+    return "CONTEXTO DE ESTA CONVERSACIÓN\n" + "\n".join(parts)
+
+
+def _run_tool(name: str, args: dict, state: dict) -> dict:
+    try:
+        if name == "mis_pedidos":
+            return tool_mis_pedidos(state["phone"])
+        if name == "consultar_pedido":
+            result = tool_consultar_pedido(state["phone"], args.get("order_number", ""), args.get("school", ""))
+            if isinstance(result, dict):
+                if result.get("order_number"):
+                    state["order_number"] = result.get("order_number")
+                school = result.get("school") or result.get("canonical_school")
+                if result.get("status") == "ok" and school:
+                    state["school"] = school
+            return result
+        if name == "fechas_entrega":
+            result = tool_fechas_entrega(args.get("school", ""))
+            if result.get("status") == "ok" and result.get("escuela"):
+                state["school"] = result["escuela"]
+            return result
+        if name == "buscar_producto":
+            return tool_buscar_producto(args.get("school", ""), args.get("query", ""))
+        if name == "pasar_a_amairani":
+            state["escalation"] = {
+                "tipo": args.get("tipo") or "otro",
+                "pregunta": (args.get("pregunta") or "").strip(),
+                "motivo": (args.get("motivo") or "").strip(),
+            }
+            return {"status": "ok", "message": "Listo: Amairani recibe el aviso. Despídete brevemente."}
+        return {"status": "error", "message": f"Herramienta desconocida: {name}"}
+    except Exception as exc:
+        logger.exception("Error en la herramienta %s", name)
+        return {"status": "error", "message": f"No se pudo consultar ({type(exc).__name__}). No inventes: "
+                                                "si no puedes contestar sin este dato, pasa a Amairani."}
+
+
+def process_message(data: ChatRequest, phone: str) -> dict:
+    contact = str(data.contact_id or "anonimo")
+    user_text = (data.message or "").strip()
+    state: dict[str, Any] = {"phone": phone, "school": data.school, "order_number": data.order_number,
+                             "escalation": None, "tools": []}
+    if not user_text:
+        return {"reply": "", "skip": True}
+
+    knowledge, source = _knowledge()
+    system = [
+        {"type": "text", "text": SYSTEM_RULES + "\n\nBASE DE CONOCIMIENTO\n" + knowledge,
+         "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": _context_block(data, bool(base._phone10(phone)))},
+    ]
+    messages = _history_get(contact) + [{"role": "user", "content": user_text}]
+
+    reply = ""
+    try:
+        client = _client()
+        for _ in range(CLAUDE_MAX_ROUNDS):
+            response = client.messages.create(
+                model=ANTHROPIC_MODEL, max_tokens=CLAUDE_MAX_TOKENS,
+                system=system, tools=TOOLS, messages=messages,
+            )
+            content = [d for d in (_block_to_dict(b) for b in response.content) if d]
+            messages.append({"role": "assistant", "content": content})
+            if response.stop_reason == "tool_use":
+                results = []
+                for block in content:
+                    if block["type"] != "tool_use":
+                        continue
+                    state["tools"].append(block["name"])
+                    result = _run_tool(block["name"], block.get("input") or {}, state)
+                    results.append({"type": "tool_result", "tool_use_id": block["id"],
+                                    "content": json.dumps(result, ensure_ascii=False, default=str)[:15000]})
+                messages.append({"role": "user", "content": results})
+                continue
+            reply = "\n".join(b["text"] for b in content if b["type"] == "text").strip()
+            break
+    except Exception:
+        logger.exception("Error llamando a Claude para %s", contact)
+        reply = ""
+
+    if not reply:
+        reply = "Déjame confirmarlo con el equipo y te respondemos en breve."
+        if not state["escalation"]:
+            state["escalation"] = {"tipo": "sin_respuesta", "pregunta": user_text[:300],
+                                   "motivo": "La IA no pudo generar una respuesta."}
+
+    _history_add(contact, user_text, reply)
+    return {
+        "reply": reply,
+        "school": state.get("school"),
+        "order_number": state.get("order_number"),
+        "needs_human": bool(state["escalation"]),
+        "escalation": state["escalation"],
+        "tools_used": state["tools"],
+        "knowledge_source": source,
+        "model": ANTHROPIC_MODEL,
+    }
+
+
+# ----------------------------------------------------------------------
+# ManyChat
+# ----------------------------------------------------------------------
+
+def _mc_info(contact_id: str) -> dict:
+    if not base.MANYCHAT_API_KEY or not str(contact_id).isdigit():
+        return {}
+    try:
+        response = requests.get(
+            f"{base.MANYCHAT_API}/fb/subscriber/getInfo", params={"subscriber_id": contact_id},
+            headers={"Authorization": f"Bearer {base.MANYCHAT_API_KEY}"}, timeout=8,
+        )
+        return (response.json() or {}).get("data") or {}
+    except Exception:
+        logger.warning("No se pudo leer el contacto %s en ManyChat", contact_id, exc_info=True)
+        return {}
+
+
+def _send_text(subscriber_id: int, text: str) -> None:
+    base._manychat_post("/fb/sending/sendContent", {
+        "subscriber_id": subscriber_id,
+        "data": {"version": "v2", "content": {"type": "whatsapp",
+                                              "messages": [{"type": "text", "text": text}]}},
+    })
+
+
+def _deliver(data: ChatRequest, info: dict, result: dict) -> None:
+    subscriber_id = int(data.contact_id)
+    _send_text(subscriber_id, result["reply"])
+
+    for field, value in ((base.MC_FIELDS["school"], result.get("school")),
+                         (base.MC_FIELDS["order_number"], result.get("order_number")),
+                         (base.MC_FIELDS["needs_human"], bool(result.get("needs_human")))):
+        if value in (None, ""):
+            continue
+        try:
+            base._manychat_post("/fb/subscriber/setCustomFieldByName",
+                                {"subscriber_id": subscriber_id, "field_name": field, "field_value": value})
+        except Exception:
+            logger.warning("No se pudo guardar %s en ManyChat", field, exc_info=True)
+
+    escalation = result.get("escalation")
+    if not escalation:
+        return
+    try:
+        base._manychat_post("/fb/subscriber/addTagByName",
+                            {"subscriber_id": subscriber_id, "tag_name": HUMAN_TAG})
+    except Exception:
+        logger.warning("No se pudo poner la etiqueta %s", HUMAN_TAG, exc_info=True)
+
+    name = " ".join(x for x in (info.get("first_name"), info.get("last_name")) if x) or data.first_name or "Sin nombre"
+    phone = info.get("whatsapp_phone") or info.get("phone") or ""
+    tipos = {"sin_respuesta": "Sin respuesta", "prospecto": "Prospecto", "cambio": "Cambio", "queja": "Queja",
+             "cancelacion": "Cancelación", "pago": "Pago", "pide_persona": "Pide una persona", "otro": "Otro"}
+    tipo = tipos.get(escalation.get("tipo"), escalation.get("tipo") or "Otro")
+    if AMAIRANI_SUBSCRIBER_ID.isdigit():
+        aviso = (f"🔔 *Conversación para ti* · {tipo}\n"
+                 f"{name} {phone}\n"
+                 f"Escuela: {result.get('school') or 'sin confirmar'}\n"
+                 f"Pide: {escalation.get('pregunta')}\n"
+                 f"Motivo: {escalation.get('motivo')}\n"
+                 "Contéstale desde el Inbox de ManyChat y quítale la etiqueta "
+                 f"\"{HUMAN_TAG}\" cuando termines para que la IA vuelva a contestar.")
+        try:
+            _send_text(int(AMAIRANI_SUBSCRIBER_ID), aviso)
+        except Exception:
+            logger.warning("No se pudo mandar el aviso a Amairani (¿fuera de la ventana de 24 h?)", exc_info=True)
+
+    if escalation.get("tipo") == "sin_respuesta":
+        stamp = _today().strftime("%d/%m/%Y %H:%M")
+        _log_unanswered(f"{stamp} · {result.get('school') or 'escuela sin confirmar'} · "
+                        f"{escalation.get('pregunta')} · ({data.first_name or 'contacto'})")
+
+
+def _has_human_tag(info: dict) -> bool:
+    return any((t or {}).get("name", "").strip().lower() == HUMAN_TAG.lower() for t in info.get("tags") or [])
+
+
+def _run_async(data: ChatRequest) -> None:
+    try:
+        with base._contact_lock(data):
+            info = _mc_info(str(data.contact_id))
+            if _has_human_tag(info):
+                logger.info("Contacto %s con etiqueta %s: la IA no contesta", data.contact_id, HUMAN_TAG)
+                return
+            # El teléfono sale de ManyChat, no del cuerpo de la petición, para que nadie
+            # pueda pedir los pedidos de otro número.
+            phone = info.get("whatsapp_phone") or info.get("phone") or ""
+            result = process_message(data, phone)
+            if result.get("skip"):
+                return
+            _deliver(data, info, result)
+    except Exception:
+        logger.exception("Error en /claude/chat_async para el contacto %s", data.contact_id)
+
+
+@router.post("/chat_async")
+def chat_async(data: ChatRequest):
+    if not data.contact_id or not str(data.contact_id).isdigit():
+        return {"status": "error", "message": "Falta contact_id válido."}
+    if not ANTHROPIC_API_KEY or not base.MANYCHAT_API_KEY:
+        return {"status": "error", "message": "Falta ANTHROPIC_API_KEY o MANYCHAT_API_KEY."}
+    threading.Thread(target=_run_async, args=(data,), daemon=True).start()
+    return {"status": "accepted"}
+
+
+@router.post("/chat")
+def chat_test(data: ChatRequest, x_test_key: str = Header(default="")):
+    """Pruebas: contesta en la respuesta HTTP sin mandar nada por ManyChat."""
+    if not CLAUDE_TEST_KEY or x_test_key != CLAUDE_TEST_KEY:
+        return {"status": "error", "message": "Falta o no coincide x-test-key."}
+    data.contact_id = data.contact_id or f"prueba-{base._phone10(data.phone) or 'sin-telefono'}"
+    with base._contact_lock(data):
+        return process_message(data, data.phone or "")
+
+
+@router.get("/health")
+def health():
+    text, source = _knowledge()
+    return {"status": "ok", "model": ANTHROPIC_MODEL, "anthropic_key": bool(ANTHROPIC_API_KEY),
+            "knowledge_source": source, "knowledge_chars": len(text),
+            "human_tag": HUMAN_TAG, "amairani_configured": AMAIRANI_SUBSCRIBER_ID.isdigit()}

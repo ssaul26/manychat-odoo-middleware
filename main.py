@@ -8,12 +8,14 @@ import logging
 import requests
 from chatgpt_odoo_api import chatgpt_app
 from ai_chat import router as ai_chat_router
+from claude_agent import router as claude_router
 
 app = FastAPI()
 
 # Conserva la integración existente y agrega el nuevo orquestador de IA.
 app.mount("/chatgpt", chatgpt_app)
 app.include_router(ai_chat_router)
+app.include_router(claude_router)
 
 # 🔐 Variables de entorno
 ODOO_URL = os.getenv("ODOO_URL")
