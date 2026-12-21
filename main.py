@@ -537,7 +537,9 @@ async def nlp_route(request: Request):
         return {"found": False, "intent": None, "msg": f"Error procesando NLP: {str(e)}"}
         
 
-MANYCHAT_API_KEY = "2663902:a54d0232e6fc431174e20594d5679c93"
+MANYCHAT_API_KEY = (os.getenv("MANYCHAT_API_KEY") or "").strip()
+if not MANYCHAT_API_KEY:
+    logger.warning("MANYCHAT_API_KEY no está configurada en Railway; no saldrán mensajes de ManyChat.")
 
 headers = {
     "Authorization": f"Bearer {MANYCHAT_API_KEY}",
