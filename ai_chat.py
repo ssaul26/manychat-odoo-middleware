@@ -1750,7 +1750,7 @@ def buscar_producto_escuela(school: str, query: str):
 
     product_fields = _available_fields(uid, models, "product.template")
     read_fields = ["id", "name", "categ_id"]
-    for optional in ("website_url", "website_id", "website_published", "is_published", "sale_ok", "active", "list_price", "description_sale"):
+    for optional in ("website_url", "website_id", "website_published", "is_published", "sale_ok", "active", "list_price", "description_sale", "description_ecommerce"):
         if optional in product_fields:
             read_fields.append(optional)
 
@@ -1871,7 +1871,7 @@ def buscar_producto_escuela(school: str, query: str):
             "product_url": product_url,
             "published": published,
             "precio_mxn": product.get("list_price"),
-            "descripcion": (_clean_html(product.get("description_sale") or "") or None) and _clean_html(product.get("description_sale"))[:400],
+            "descripcion": _clean_html(product.get("description_ecommerce") or product.get("description_sale") or "")[:400] or None,
             "_score": score,
         })
 
