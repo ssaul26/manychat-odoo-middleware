@@ -836,17 +836,35 @@ def _amairani_subscriber() -> Optional[int]:
     return None
 
 
+_UNSENT: list[str] = []
+
+
 def _notify_amairani(text: str) -> bool:
+    """Avisa a Amairani. Si todavía no se sabe su contacto o WhatsApp no deja escribirle
+    (más de 24 h sin que ella escriba), el aviso se guarda y se manda en cuanto ella escriba."""
     subscriber = _amairani_subscriber()
-    if not subscriber:
-        logger.warning("Amairani no está configurada (AMAIRANI_PHONE / AMAIRANI_SUBSCRIBER_ID)")
-        return False
-    try:
-        _send_text(subscriber, text)
-        return True
-    except Exception:
-        logger.warning("No se pudo avisar a Amairani (¿pasaron más de 24 h desde su último mensaje?)", exc_info=True)
-        return False
+    if subscriber:
+        try:
+            _send_text(subscriber, text)
+            return True
+        except Exception:
+            logger.warning("No se pudo avisar a Amairani (¿más de 24 h desde su último mensaje?)", exc_info=True)
+    else:
+        logger.warning("Todavía no sé el contacto de Amairani en ManyChat; guardo el aviso")
+    _UNSENT.append(text)
+    del _UNSENT[:-30]
+    return False
+
+
+def _amairani_wrote(contact_id: str) -> None:
+    """Amairani escribió: recordamos su contacto y le mandamos los avisos pendientes."""
+    if str(contact_id).isdigit():
+        if _AMAIRANI_CACHE.get("id") != int(contact_id):
+            logger.info("Contacto de Amairani en ManyChat: %s", contact_id)
+        _AMAIRANI_CACHE.update({"id": int(contact_id), "ts": time.time() + 10 ** 9})
+    pending, _UNSENT[:] = list(_UNSENT), []
+    for text in pending:
+        _notify_amairani(text)
 
 
 ANSWER_PROMPT = """Eres el asistente de Sporthouse en WhatsApp. Una mamá hizo una pregunta que no sabías y la persona del equipo (Amairani) ya respondió. Redacta el mensaje para la mamá usando SOLO lo que dijo el equipo: corto (máximo 3 líneas), cálido, en el idioma de la mamá, sin mencionar a Amairani ni que "el equipo te pidió decir". Además decide si la respuesta sirve para otras mamás (información general de la escuela, productos, entregas, políticas) o si es solo de este caso (su pedido, su pago, algo personal).
@@ -903,6 +921,8 @@ def _run_async(data: ChatRequest) -> None:
             info = _mc_info(str(data.contact_id))
             sender = base._phone10(info.get("whatsapp_phone") or info.get("phone"))
             match = CODE_RE.match(data.message or "")
+            if AMAIRANI_PHONE and sender == AMAIRANI_PHONE:
+                _amairani_wrote(str(data.contact_id))
             if AMAIRANI_PHONE and sender == AMAIRANI_PHONE and match:
                 _handle_amairani_answer(match.group(1).upper(), (data.message or "")[match.end():].strip())
                 return
