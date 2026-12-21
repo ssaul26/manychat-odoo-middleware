@@ -30,7 +30,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 import requests
-from fastapi import APIRouter, Header
+from fastapi import APIRouter, Header, Request
+from starlette.concurrency import run_in_threadpool
 
 import ai_chat as base
 from ai_chat import ChatRequest
@@ -43,6 +44,13 @@ ANTHROPIC_MODEL = (os.getenv("ANTHROPIC_MODEL") or "claude-haiku-5-5").strip()
 CLAUDE_MAX_TOKENS = int(os.getenv("CLAUDE_MAX_TOKENS", "1500"))
 CLAUDE_MAX_ROUNDS = int(os.getenv("CLAUDE_MAX_ROUNDS", "8"))
 CLAUDE_TEST_KEY = (os.getenv("CLAUDE_TEST_KEY") or "").strip()
+
+# Enrutamiento: "claude" = todos con Claude; "prueba" = solo los teléfonos de CLAUDE_TEST_PHONES
+# (10 dígitos, separados por coma) y los demás a la IA anterior; "anterior" = todos a la IA anterior.
+CLAUDE_ROUTE_MODE = (os.getenv("CLAUDE_ROUTE_MODE") or "prueba").strip().lower()
+CLAUDE_TEST_PHONES = {p for p in (re.sub(r"\D", "", x)[-10:] for x in (os.getenv("CLAUDE_TEST_PHONES") or "").split(",")) if len(p) == 10}
+CLAUDE_FALLBACK_URL = (os.getenv("CLAUDE_FALLBACK_URL")
+                       or "https://manychat-odoo-middleware-sporthouse-ai-test.up.railway.app/chat_async").strip()
 
 HUMAN_TAG = (os.getenv("CLAUDE_HUMAN_TAG") or "Atención humana").strip()
 AMAIRANI_SUBSCRIBER_ID = (os.getenv("AMAIRANI_SUBSCRIBER_ID") or "").strip()
@@ -693,10 +701,36 @@ def _run_async(data: ChatRequest) -> None:
         logger.exception("Error en /claude/chat_async para el contacto %s", data.contact_id)
 
 
+def _claude_enabled_for(contact_id: str) -> tuple[bool, dict]:
+    """En modo prueba solo contestan con Claude los teléfonos de CLAUDE_TEST_PHONES; los demás
+    siguen con la IA anterior (CLAUDE_FALLBACK_URL)."""
+    if CLAUDE_ROUTE_MODE != "prueba":
+        return True, {}
+    info = _mc_info(contact_id)
+    phone = base._phone10(info.get("whatsapp_phone") or info.get("phone"))
+    return bool(phone and phone in CLAUDE_TEST_PHONES), info
+
+
+def _forward_to_fallback(body: dict) -> dict:
+    try:
+        response = requests.post(CLAUDE_FALLBACK_URL, json=body, timeout=10)
+        return response.json()
+    except Exception:
+        logger.exception("No se pudo reenviar el mensaje a la IA anterior")
+        return {"status": "error", "message": "No se pudo reenviar a la IA anterior."}
+
+
 @router.post("/chat_async")
-def chat_async(data: ChatRequest):
+async def chat_async(request: Request):
+    body = await request.json()
+    data = ChatRequest(**body)
     if not data.contact_id or not str(data.contact_id).isdigit():
         return {"status": "error", "message": "Falta contact_id válido."}
+    if CLAUDE_ROUTE_MODE == "prueba" or CLAUDE_ROUTE_MODE == "anterior":
+        enabled, _ = (False, {}) if CLAUDE_ROUTE_MODE == "anterior" else await run_in_threadpool(
+            _claude_enabled_for, str(data.contact_id))
+        if not enabled:
+            return await run_in_threadpool(_forward_to_fallback, body)
     if not ANTHROPIC_API_KEY or not base.MANYCHAT_API_KEY:
         return {"status": "error", "message": "Falta ANTHROPIC_API_KEY o MANYCHAT_API_KEY."}
     threading.Thread(target=_run_async, args=(data,), daemon=True).start()
@@ -717,5 +751,6 @@ def chat_test(data: ChatRequest, x_test_key: str = Header(default="")):
 def health():
     text, source = _knowledge()
     return {"status": "ok", "model": ANTHROPIC_MODEL, "anthropic_key": bool(ANTHROPIC_API_KEY),
+            "route_mode": CLAUDE_ROUTE_MODE, "test_phones": len(CLAUDE_TEST_PHONES),
             "knowledge_source": source, "knowledge_chars": len(text),
             "human_tag": HUMAN_TAG, "amairani_configured": AMAIRANI_SUBSCRIBER_ID.isdigit()}
