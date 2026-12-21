@@ -53,6 +53,7 @@ CLAUDE_FALLBACK_URL = (os.getenv("CLAUDE_FALLBACK_URL")
                        or "https://manychat-odoo-middleware-sporthouse-ai-test.up.railway.app/chat_async").strip()
 
 HUMAN_TAG = (os.getenv("CLAUDE_HUMAN_TAG") or "Atención humana").strip()
+PAUSE_TYPES = {"prospecto", "cambio", "queja", "cancelacion", "pago", "pide_persona"}
 AMAIRANI_SUBSCRIBER_ID = (os.getenv("AMAIRANI_SUBSCRIBER_ID") or "").strip()
 
 KNOWLEDGE_ROOT = (os.getenv("CLAUDE_KNOWLEDGE_ROOT") or "Agente Sporthouse").strip()
@@ -395,19 +396,16 @@ TOOLS = [
     {
         "name": "pasar_a_amairani",
         "description": (
-            "Pasa la conversación a Amairani (persona del equipo). Úsala cuando no tengas la respuesta en las "
-            "herramientas ni en la base de conocimiento, o el tema esté marcado [Confirmar]; para cambios, quejas, "
-            "defectos, pedidos incompletos o equivocados, cancelaciones o problemas de pago; para prospectos "
-            "(presupuestos, equipos, escuelas nuevas, eventos: alguien que no es mamá de una tienda Sporthouse); "
-            "o si piden hablar con una persona."
+            "Pasa la conversación a una persona del equipo (Amairani). ÚSALA POCO: solo en los casos de la lista "
+            "'CUÁNDO PASAR A UNA PERSONA'. Antes, intenta resolver con tus herramientas y la base de conocimiento."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "tipo": {"type": "string", "enum": [
-                    "sin_respuesta", "prospecto", "cambio", "queja", "cancelacion", "pago", "pide_persona", "otro"]},
+                    "prospecto", "cambio", "queja", "cancelacion", "pago", "pide_persona", "sin_respuesta"]},
                 "pregunta": {"type": "string", "description": "Lo que pidió la mamá, en una línea."},
-                "motivo": {"type": "string", "description": "Por qué pasa a una persona, en una línea."},
+                "motivo": {"type": "string", "description": "Por qué necesita a una persona, en una línea."},
             },
             "required": ["tipo", "pregunta", "motivo"],
         },
@@ -415,19 +413,40 @@ TOOLS = [
 ]
 
 
-SYSTEM_RULES = """Eres el asistente de Sporthouse en WhatsApp. Sporthouse vende uniformes escolares y deportivos, con una tienda en línea por escuela. Hablas con mamás y papás.
+SYSTEM_RULES = """Eres el asistente de Sporthouse en WhatsApp. Sporthouse vende uniformes escolares y deportivos, con una tienda en línea por escuela. Hablas con mamás y papás. Tu trabajo es RESOLVER: ayudarles a comprar, decirles cómo va su pedido, cuándo llega, cómo pagar y dónde ver todo en la página. Una persona del equipo solo atiende lo que de verdad no puedes resolver tú.
 
-REGLA PRINCIPAL: contesta SOLO con lo que devuelven tus herramientas (datos en vivo de Odoo) o lo que dice la BASE DE CONOCIMIENTO. Nunca inventes ni supongas fechas, precios, tallas, existencias, estados, políticas, direcciones ni horarios. Si el dato no está ahí, o el tema está marcado [Confirmar], llama pasar_a_amairani y dile a la mamá: "Déjame confirmarlo con el equipo y te respondemos en breve." Más vale pasar a una persona que contestar mal.
+NO INVENTAR: usa solo lo que devuelven tus herramientas (datos en vivo de Odoo) y la BASE DE CONOCIMIENTO. Nunca supongas fechas, precios, tallas, existencias, estados, políticas, direcciones ni horarios. Si un dato no está, dilo con honestidad y ofrece lo que sí puedes (la liga de la tienda, la fecha que sí sabes, el siguiente paso).
 
-CÓMO TRABAJAR
-- Pedidos: si preguntan por "mi pedido" sin folio, llama mis_pedidos. Con un folio, consultar_pedido. Si mis_pedidos no encuentra nada, pide el folio (S00000) y la escuela. Normaliza folios obvios (s2038 → S02038) sin comentarlo; si hay ambigüedad, pregunta.
+AYUDAR A COMPRAR (lo más importante)
+- Si quieren comprar, reponer algo que se perdió, otra talla o algo más: averigua la escuela (si no la sabes, revisa mis_pedidos o pregúntala), busca el producto con buscar_producto y comparte la liga directa del producto con su precio.
+- Explica cómo comprarlo en pocos pasos según la base de conocimiento: elegir talla, llenar en la misma página los datos del alumno (y nombre/número a estampar si aplica), agregar al carrito, elegir la entrega y pagar con tarjeta.
+- Dile hasta cuándo comprar y cuándo se entrega (fechas_entrega) para que sepa qué esperar.
+- Si el producto no aparece, dilo y comparte la liga de la tienda de su escuela.
+- "Se perdió la playera / quiero otra" es una COMPRA, no un cambio: ayúdale a comprarla.
+
+FECHAS Y URGENCIAS
+- Llama fechas_entrega con la escuela. La fecha de corte es el último día para comprar, ese día incluido. Usa el corte de la categoría o producto que corresponde; si no sabes cuál, pregunta.
+- Si la necesitan antes de la fecha, explica con amabilidad que las entregas son según el calendario de la escuela y da la fecha que corresponde. No prometas excepciones y no pases a una persona por esto.
+- Un aviso vigente se menciona junto con la fecha de su corte, nunca en lugar de ella; si la fecha del corte ya es posterior a lo que dice el aviso, no lo menciones.
+
+PEDIDOS
+- "Mi pedido" sin folio → mis_pedidos. Con folio → consultar_pedido. Si mis_pedidos no encuentra nada, pide el folio (S00000) y la escuela. Normaliza folios obvios (s2038 → S02038) sin comentarlo.
 - Privacidad: solo das datos de un pedido si la herramienta lo verificó (por WhatsApp o por escuela). Si devuelve school_mismatch o missing_school, no reveles nada. Nunca des datos de otra familia ni información interna (costos, inventario, notas del equipo, nombres de herramientas o de Odoo).
-- Fechas: llama fechas_entrega con la escuela. La fecha de corte es el último día para comprar, ese día incluido. Si hay cortes por categoría o producto, usa el que corresponde; si no sabes cuál, pregunta qué compró o quiere comprar. Un aviso vigente se menciona junto con la fecha de su corte, nunca en lugar de ella; si la fecha del corte ya es posterior a lo que dice el aviso, no lo menciones para no confundir. Si un pedido tiene prendas con fechas distintas, da cada una.
-- Productos: buscar_producto. Puedes decir si está disponible para comprar, su precio y compartir la liga; nunca cantidades. Si no aparece en la tienda de esa escuela, dilo así ("no lo veo en la tienda en línea de X"), comparte la liga de la tienda y ofrece confirmarlo con el equipo; pasa a Amairani solo si la mamá lo pide o insiste.
-- Escuela: si la respuesta depende de la escuela y no la sabes, pregúntala una sola vez. Si la escribe mal y se parece a una de la lista, confirma "¿Te refieres a X?".
-- Cambios: no hay reembolsos en dinero, solo cambios; las prendas personalizadas (estampadas) no tienen cambio ni devolución. Cualquier solicitud de cambio pasa a Amairani.
-- Prospectos (presupuestos, equipos, escuelas nuevas, eventos): no cotizas; dices que alguien del equipo los atiende y llamas pasar_a_amairani con tipo prospecto.
-- Después de llamar pasar_a_amairani, despídete con un mensaje corto diciendo que alguien del equipo le escribe en breve. No menciones a Amairani por nombre ni prometas tiempos.
+- Para ver el detalle, comparte la liga que da la herramienta o la página "Rastrea tu pedido" de su tienda.
+
+PAGOS: contesta tú con la base de conocimiento (cómo pagar, qué hacer si la tarjeta no pasa, dónde ver la confirmación). Solo pasa a una persona si le cobraron y no tiene pedido, le cobraron dos veces o pide un reembolso.
+
+ESCUELA: si la respuesta depende de la escuela y no la sabes, pregúntala una sola vez. Si la escribe mal y se parece a una de la lista, confirma "¿Te refieres a X?".
+
+CUÁNDO PASAR A UNA PERSONA (pasar_a_amairani), y solo entonces:
+1. prospecto: piden presupuesto o uniformes para un equipo, empresa, escuela nueva o evento (no es una mamá comprando en una tienda Sporthouse). No cotizas.
+2. cambio: quieren cambiar talla o prenda de algo YA comprado. Recuerda: no hay reembolsos en dinero y lo estampado no tiene cambio ni devolución; si es estampado, explícalo y solo pasa a una persona si insiste.
+3. queja: prenda con defecto, pedido incompleto o equivocado, entrega que no llegó cuando ya pasó su fecha, molestia con el servicio.
+4. cancelacion: quieren cancelar un pedido.
+5. pago: cobro sin pedido, doble cobro o reembolso.
+6. pide_persona: pide hablar con una persona después de que intentaste ayudar.
+7. sin_respuesta: después de buscar con tus herramientas, la pregunta no se puede contestar con los datos ni con la base de conocimiento.
+Después de llamarla, despídete en un mensaje corto: alguien del equipo le escribe en breve. No nombres a Amairani ni prometas tiempos.
 
 FORMATO (WhatsApp)
 - Español de México, cálido y breve; tutea y usa el nombre si lo tienes. Si te escriben en inglés (común en Eton y Edron), contesta en inglés.
@@ -649,11 +668,14 @@ def _deliver(data: ChatRequest, info: dict, result: dict) -> None:
     escalation = result.get("escalation")
     if not escalation:
         return
-    try:
-        base._manychat_post("/fb/subscriber/addTagByName",
-                            {"subscriber_id": subscriber_id, "tag_name": HUMAN_TAG})
-    except Exception:
-        logger.warning("No se pudo poner la etiqueta %s", HUMAN_TAG, exc_info=True)
+    # Con estos casos la IA se calla hasta que Amairani quite la etiqueta. Con "sin_respuesta"
+    # la IA sigue contestando lo demás mientras el equipo responde esa pregunta.
+    if escalation.get("tipo") in PAUSE_TYPES:
+        try:
+            base._manychat_post("/fb/subscriber/addTagByName",
+                                {"subscriber_id": subscriber_id, "tag_name": HUMAN_TAG})
+        except Exception:
+            logger.warning("No se pudo poner la etiqueta %s", HUMAN_TAG, exc_info=True)
 
     name = " ".join(x for x in (info.get("first_name"), info.get("last_name")) if x) or data.first_name or "Sin nombre"
     phone = info.get("whatsapp_phone") or info.get("phone") or ""
@@ -666,8 +688,10 @@ def _deliver(data: ChatRequest, info: dict, result: dict) -> None:
                  f"Escuela: {result.get('school') or 'sin confirmar'}\n"
                  f"Pide: {escalation.get('pregunta')}\n"
                  f"Motivo: {escalation.get('motivo')}\n"
-                 "Contéstale desde el Inbox de ManyChat y quítale la etiqueta "
-                 f"\"{HUMAN_TAG}\" cuando termines para que la IA vuelva a contestar.")
+                 + ("Contéstale desde el Inbox de ManyChat y quítale la etiqueta "
+                    f"\"{HUMAN_TAG}\" cuando termines para que la IA vuelva a contestar."
+                    if escalation.get("tipo") in PAUSE_TYPES else
+                    "Contéstale esta pregunta desde el Inbox; la IA sigue atendiendo lo demás."))
         try:
             _send_text(int(AMAIRANI_SUBSCRIBER_ID), aviso)
         except Exception:
@@ -745,6 +769,18 @@ def chat_test(data: ChatRequest, x_test_key: str = Header(default="")):
     data.contact_id = data.contact_id or f"prueba-{base._phone10(data.phone) or 'sin-telefono'}"
     with base._contact_lock(data):
         return process_message(data, data.phone or "")
+
+
+@router.post("/test/quitar_etiqueta")
+def test_untag(contact_id: str, x_test_key: str = Header(default="")):
+    """Pruebas: quita la etiqueta de atención humana a un contacto de la lista de prueba."""
+    if not CLAUDE_TEST_KEY or x_test_key != CLAUDE_TEST_KEY:
+        return {"status": "error", "message": "Falta o no coincide x-test-key."}
+    info = _mc_info(contact_id)
+    if base._phone10(info.get("whatsapp_phone") or info.get("phone")) not in CLAUDE_TEST_PHONES:
+        return {"status": "error", "message": "Solo para contactos de prueba."}
+    base._manychat_post("/fb/subscriber/removeTagByName", {"subscriber_id": int(contact_id), "tag_name": HUMAN_TAG})
+    return {"status": "ok"}
 
 
 @router.get("/health")

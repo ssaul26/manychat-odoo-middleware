@@ -145,3 +145,22 @@ Con estas respuestas la IA puede contestar sola los casos que hoy pasaría a Ama
 - [ ] Los 24 Estados Sporthouse: qué significa cada uno de los que faltan.
 - [ ] Edron, Cedros, UP Prepa, Club España y SLD: dónde se entrega y qué se personaliza.
 - [ ] WhatsApp de Amairani para el aviso cuando la IA le pasa una conversación.
+
+## Cómo comprar en la tienda
+
+La IA ayuda a comprar: busca el producto, comparte su liga y explica los pasos. Reponer una prenda perdida o comprar otra talla es una compra nueva, no un cambio.
+
+1. Entrar a la tienda de su escuela (o a la liga del producto que comparte la IA).
+2. Elegir el producto, la talla y, si aplica, el género o la opción.
+3. En la misma página del producto llenar los datos del alumno: nombre completo, grado y, en las prendas que se estampan, nombre a estampar y número (en IMS y CMR el número lo asigna el profesor).
+4. Agregar al carrito. Se pueden comprar prendas para varios alumnos en el mismo pedido.
+5. En el carrito, elegir la forma de entrega que ofrece su escuela (colegio, Samara o domicilio) y pagar.
+6. Al terminar llega el correo de confirmación con el número de pedido (S00000). El avance se ve en "Rastrea tu pedido" de la tienda y llegan avisos por WhatsApp y correo cuando cambia el estado.
+
+## Pagos
+
+- Se paga en línea con tarjeta, al final de la compra.
+- Si la tarjeta no pasa: revisar que los datos estén bien escritos, que tenga saldo o línea de crédito y que el banco permita compras en línea (a veces el banco pide autorizar la compra en su app). Se puede intentar de nuevo o con otra tarjeta.
+- Si el pago se hizo, llega el correo de confirmación con el número de pedido; si no aparece, revisar la carpeta de spam.
+- Solo pasan a una persona: un cobro sin pedido, un doble cobro o una solicitud de reembolso.
+- **[Confirmar]** si hay meses sin intereses u otros métodos de pago.
